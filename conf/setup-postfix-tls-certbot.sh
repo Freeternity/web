@@ -1,7 +1,11 @@
-#!/usr/bin/env bash
+#!/bin/bash
 #
 # Configure Postfix on Debian/Ubuntu to use Let's Encrypt TLS certs from Certbot,
 # and install a renewal deploy hook so Postfix reloads after auto-renewal.
+#
+# IMPORTANT: use bash, not sh (dash does not support this script's bash options):
+#   sudo bash setup-postfix-tls-certbot.sh obtain-webroot
+# If you run `sh setup-postfix-tls-certbot.sh`, we re-exec under /bin/bash automatically.
 #
 # Prerequisites:
 #   - DNS A/AAAA for DOMAIN points to this server
@@ -13,14 +17,31 @@
 #   sudo bash conf/setup-postfix-tls-certbot.sh obtain-webroot
 #   sudo bash conf/setup-postfix-tls-certbot.sh obtain-standalone
 #   sudo bash conf/setup-postfix-tls-certbot.sh obtain-nginx
-#   sudo bash conf/setup-postfix-tls-certbot.sh apply-postfix-only   # cert already exists
+#   sudo bash conf/setup-postfix-tls-certbot.sh apply-postfix-only
 #   sudo bash conf/setup-postfix-tls-certbot.sh install-renewal-hook
 #   sudo bash conf/setup-postfix-tls-certbot.sh dry-run-renew
 #
+
+# When invoked as `sh this.sh`, dash runs us — re-exec with bash before any bash-only features.
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "[postfix-tls-setup] Re-exec under bash (you used sh/dash; use: bash $0 $*)" >&2
+  exec /bin/bash "$0" "$@"
+fi
+
 set -euo pipefail
 
+LOG_PREFIX="[postfix-tls-setup]"
+
+log() {
+  echo "$LOG_PREFIX $(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$@"
+}
+
+log_cmd() {
+  log "RUN:" "$@"
+  "$@"
+}
+
 DOMAIN="${DOMAIN:-freeternity.com}"
-# Email for Let's Encrypt account (expiry notices). Override: CERTBOT_EMAIL=you@domain.com
 CERTBOT_EMAIL="${CERTBOT_EMAIL:-admin@${DOMAIN}}"
 WEBROOT="${WEBROOT:-/var/www/html}"
 
@@ -33,93 +54,125 @@ DEPLOY_HOOK_NAME="99-reload-postfix"
 DEPLOY_HOOK_PATH="${DEPLOY_HOOK_DIR}/${DEPLOY_HOOK_NAME}"
 
 die() {
-  echo "ERROR: $*" >&2
+  log "ERROR:" "$@"
   exit 1
 }
 
 need_root() {
-  [[ "${EUID:-0}" -eq 0 ]] || die "Run as root (sudo)."
+  uid="$(id -u)"
+  log "check root: id -u => $uid"
+  [ "$uid" -eq 0 ] || die "Run as root (sudo). Current uid=$uid"
 }
 
 have_cert() {
-  [[ -f "$CERT_FILE" && -f "$KEY_FILE" ]]
+  [ -f "$CERT_FILE" ] && [ -f "$KEY_FILE" ]
 }
 
 cmd_obtain_webroot() {
+  log "=== obtain-webroot start DOMAIN=$DOMAIN WEBROOT=$WEBROOT ==="
   need_root
   command -v certbot >/dev/null 2>&1 || die "Install certbot: apt-get install -y certbot"
-  [[ -d "$WEBROOT" ]] || die "WEBROOT does not exist: $WEBROOT (set WEBROOT=... or create directory)"
-  certbot certonly \
+  log "certbot found:" "$(command -v certbot)"
+  [ -d "$WEBROOT" ] || die "WEBROOT does not exist: $WEBROOT (set WEBROOT=... or create directory)"
+  log "WEBROOT ok:" "$WEBROOT"
+  log "invoking certbot certonly (webroot)..."
+  log_cmd certbot certonly \
     --non-interactive \
     --agree-tos \
     -m "$CERTBOT_EMAIL" \
     --webroot -w "$WEBROOT" \
     -d "$DOMAIN" \
     ${CERTBOT_EXTRA_ARGS:-}
+  log "certbot certonly finished"
   apply_postfix_tls
   install_renewal_hook
   reload_postfix
-  echo "OK: certificate obtained and Postfix updated."
+  log "=== obtain-webroot DONE ==="
 }
 
 cmd_obtain_standalone() {
+  log "=== obtain-standalone start DOMAIN=$DOMAIN ==="
   need_root
   command -v certbot >/dev/null 2>&1 || die "Install certbot: apt-get install -y certbot"
-  echo "Stopping anything on :80 briefly for standalone auth (adjust if you use another method)."
-  certbot certonly \
+  log "certbot found:" "$(command -v certbot)"
+  log "NOTE: standalone needs TCP port 80 free during issuance"
+  log "invoking certbot certonly (standalone)..."
+  log_cmd certbot certonly \
     --non-interactive \
     --agree-tos \
     -m "$CERTBOT_EMAIL" \
     --standalone \
     -d "$DOMAIN" \
     ${CERTBOT_EXTRA_ARGS:-}
+  log "certbot certonly finished"
   apply_postfix_tls
   install_renewal_hook
   reload_postfix
-  echo "OK: certificate obtained and Postfix updated."
+  log "=== obtain-standalone DONE ==="
 }
 
 cmd_obtain_nginx() {
+  log "=== obtain-nginx start DOMAIN=$DOMAIN ==="
   need_root
   command -v certbot >/dev/null 2>&1 || die "Install certbot: apt-get install -y certbot python3-certbot-nginx"
-  certbot certonly \
+  log "certbot found:" "$(command -v certbot)"
+  log "invoking certbot certonly (nginx plugin)..."
+  log_cmd certbot certonly \
     --non-interactive \
     --agree-tos \
     -m "$CERTBOT_EMAIL" \
     --nginx \
     -d "$DOMAIN" \
     ${CERTBOT_EXTRA_ARGS:-}
+  log "certbot certonly finished"
   apply_postfix_tls
   install_renewal_hook
   reload_postfix
-  echo "OK: certificate obtained and Postfix updated."
+  log "=== obtain-nginx DONE ==="
 }
 
 apply_postfix_tls() {
+  log "=== apply_postfix_tls ==="
   need_root
-  have_cert || die "Missing cert files under $LE_LIVE — run an obtain-* command first."
+  if have_cert; then
+    log "cert files present:" "$CERT_FILE" "$KEY_FILE"
+  else
+    log "missing cert under $LE_LIVE"
+    ls -la "$LE_LIVE" 2>&1 || log "(directory list failed)"
+    die "Missing cert files — run an obtain-* command first."
+  fi
   command -v postconf >/dev/null 2>&1 || die "postconf not found — is Postfix installed?"
+  log "postconf:" "$(command -v postconf)"
 
-  # fullchain.pem includes the LE chain; clients verify correctly against smtpd_tls_cert_file.
+  log "postconf -e smtpd_tls_cert_file=$CERT_FILE"
   postconf -e "smtpd_tls_cert_file=${CERT_FILE}"
+  log "postconf -e smtpd_tls_key_file=$KEY_FILE"
   postconf -e "smtpd_tls_key_file=${KEY_FILE}"
+  log "postconf -e smtpd_tls_security_level=may"
   postconf -e "smtpd_tls_security_level=may"
 
-  echo "Postfix TLS paths set to Let's Encrypt for $DOMAIN"
+  log "verify postconf -n (TLS lines):"
+  postconf -n | grep -E '^smtpd_tls_(cert_file|key_file|security_level)=' || true
+  log "=== apply_postfix_tls DONE ==="
 }
 
 cmd_apply_postfix_only() {
+  log "=== apply-postfix-only ==="
   apply_postfix_tls
   reload_postfix
+  log "=== apply-postfix-only DONE ==="
 }
 
 install_renewal_hook() {
+  log "=== install_renewal_hook path=$DEPLOY_HOOK_PATH ==="
   need_root
+  log "mkdir -p $DEPLOY_HOOK_DIR"
   mkdir -p "$DEPLOY_HOOK_DIR"
   cat >"$DEPLOY_HOOK_PATH" <<'HOOK'
 #!/usr/bin/env bash
 # Deployed by Freeternity setup-postfix-tls-certbot.sh — runs after each successful renewal.
 set -e
+echo "[postfix-tls-deploy-hook] $(date -u '+%Y-%m-%dT%H:%M:%SZ') reloading postfix after cert renew"
 if command -v systemctl >/dev/null 2>&1; then
   systemctl reload postfix
 elif command -v service >/dev/null 2>&1; then
@@ -129,66 +182,80 @@ else
 fi
 HOOK
   chmod +x "$DEPLOY_HOOK_PATH"
-  echo "Installed renewal deploy hook: $DEPLOY_HOOK_PATH"
-  echo "Certbot's systemd timer will run renew; this hook reloads Postfix when certs change."
+  log "hook installed, mode:" "$(ls -l "$DEPLOY_HOOK_PATH")"
+  log "=== install_renewal_hook DONE ==="
 }
 
 cmd_install_renewal_hook() {
+  log "=== command install-renewal-hook ==="
   need_root
   install_renewal_hook
 }
 
 reload_postfix() {
+  log "=== reload_postfix ==="
   if command -v systemctl >/dev/null 2>&1; then
+    log "systemctl reload postfix"
     systemctl reload postfix
   elif command -v service >/dev/null 2>&1; then
+    log "service postfix reload"
     service postfix reload
   else
+    log "postfix reload"
     postfix reload
   fi
-  echo "Postfix reloaded."
+  log "postfix reload returned $?"
+  log "=== reload_postfix DONE ==="
 }
 
 cmd_dry_run_renew() {
+  log "=== dry-run-renew ==="
   need_root
   command -v certbot >/dev/null 2>&1 || die "certbot not installed"
-  certbot renew --dry-run
-  echo "Dry-run OK. Enable timer if needed: systemctl enable --now certbot.timer"
+  log_cmd certbot renew --dry-run
+  log "Dry-run OK. Enable timer: systemctl enable --now certbot.timer"
+  log "=== dry-run-renew DONE ==="
 }
 
 cmd_help() {
   cat <<EOF
-Domain: $DOMAIN  (override: DOMAIN=other.com sudo -E bash ...)
+$LOG_PREFIX Domain: $DOMAIN  (override: DOMAIN=other.com sudo -E bash ...)
+
+Use BASH (not plain sh):
+  sudo bash $0 obtain-webroot
 
 Commands:
-  obtain-webroot       certbot --webroot -w $WEBROOT (set WEBROOT if different)
+  obtain-webroot       certbot --webroot -w $WEBROOT
   obtain-standalone    certbot --standalone (needs free :80)
-  obtain-nginx         certbot --nginx (needs python3-certbot-nginx)
-  apply-postfix-only   point Postfix at existing /etc/letsencrypt/live/$DOMAIN/
-  install-renewal-hook install / reload Postfix after renew (idempotent)
+  obtain-nginx         certbot --nginx
+  apply-postfix-only   point Postfix at /etc/letsencrypt/live/$DOMAIN/
+  install-renewal-hook deploy hook for postfix reload on renew
   dry-run-renew        certbot renew --dry-run
 
-Auto-renewal (Debian/Ubuntu):
+Auto-renewal:
   systemctl enable --now certbot.timer
-  systemctl status certbot.timer
 
-Optional env:
-  CERTBOT_EMAIL=you@domain.com
-  CERTBOT_EXTRA_ARGS="--dry-run"   (for testing; remove for real issuance)
+Env: CERTBOT_EMAIL, WEBROOT, CERTBOT_EXTRA_ARGS
 EOF
 }
 
 main() {
+  log "script start argv=$* shell=$0 bash=$BASH_VERSION"
+  log "DOMAIN=$DOMAIN CERTBOT_EMAIL=$CERTBOT_EMAIL LE_LIVE=$LE_LIVE"
   case "${1:-help}" in
-    obtain-webroot)     cmd_obtain_webroot ;;
-    obtain-standalone) cmd_obtain_standalone ;;
-    obtain-nginx)       cmd_obtain_nginx ;;
-    apply-postfix-only) cmd_apply_postfix_only ;;
+    obtain-webroot)       cmd_obtain_webroot ;;
+    obtain-standalone)    cmd_obtain_standalone ;;
+    obtain-nginx)         cmd_obtain_nginx ;;
+    apply-postfix-only)   cmd_apply_postfix_only ;;
     install-renewal-hook) cmd_install_renewal_hook ;;
-    dry-run-renew)      cmd_dry_run_renew ;;
-    help|-h|--help)     cmd_help ;;
-    *)                  cmd_help; die "Unknown command: $1" ;;
+    dry-run-renew)        cmd_dry_run_renew ;;
+    help|-h|--help)       cmd_help ;;
+    *)
+      cmd_help
+      die "Unknown command: ${1:-} — pass help for usage"
+      ;;
   esac
+  log "script exit ok"
 }
 
 main "$@"
