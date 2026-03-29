@@ -4,6 +4,7 @@ const express = require('express');
 const router = express.Router();
 const nano = require('nano')('http://' + process.env.admin_username + ':' + process.env.admin_password + '@localhost:5984');
 const settings = require('../settings.js');
+const { subscribeByEmail } = require('../lib/newsletterSubscriber.js');
 const http = require('http');
 
 
@@ -20,7 +21,7 @@ const applicationsDb = nano.use(settings.COUCHDB_PREFIX + 'applications');
 // Handle application submission
 router.post('/', async (req, res) => {
     console.log('POST /apply route hit'); // Add this line for logging
-    const { username, password, email, full_name } = req.body;
+    const { username, password, email, full_name, newsletter_subscribe } = req.body;
     const ipAddress = req.ip;
     const referer = req.headers.referer || 'freeternity.com/apply'; // Use the actual referer or a default value
 
@@ -74,6 +75,21 @@ router.post('/', async (req, res) => {
         } else {
             console.error('Error processing application:', err);
             return res.status(500).json({ message: 'Internal server error.' });
+        }
+    }
+
+    const wantsNewsletter =
+        newsletter_subscribe === true ||
+        newsletter_subscribe === 'true' ||
+        newsletter_subscribe === 1;
+    if (wantsNewsletter) {
+        try {
+            const sub = await subscribeByEmail(email, 'apply');
+            if (!sub.ok) {
+                console.warn('Newsletter subscribe (apply):', sub.message);
+            }
+        } catch (subErr) {
+            console.warn('Newsletter subscribe (apply) error:', subErr.message || subErr);
         }
     }
 

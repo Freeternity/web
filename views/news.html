@@ -1,5 +1,14 @@
 {% extends 'index.html' %}
 
+{% block header_msg %}
+    <h1 class="mb-5">
+        Longevity for all, completely free.
+    </h1>
+    <button type="button" class="btn btn-default" data-toggle="modal" data-target="#modal-newsletter" style="background: #fff;">
+        Subscribe by Email
+    </button>
+{% endblock %}
+
 {% block css %}
     <style>
         .actions { margin-top: 10px; }
@@ -116,6 +125,39 @@
             News.redirectToTotalPages();
         });
     </script>
+    <script>
+        $(document).ready(function () {
+            $('#newsletter-submit').on('click', function () {
+                var email = ($('#newsletter-email').val() || '').trim();
+                var msg = $('#newsletter-msg');
+                msg.text('');
+                if (!email) {
+                    msg.text('Please enter your email.');
+                    return;
+                }
+                fetch('/api/newsletter/subscribe', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email: email })
+                })
+                    .then(function (r) { return r.json().then(function (data) { return { ok: r.ok, data: data }; }); })
+                    .then(function (res) {
+                        if (res.ok && res.data && res.data.ok) {
+                            msg.removeClass('text-danger').addClass('text-success');
+                            msg.text(res.data.message || 'Subscribed.');
+                            $('#newsletter-email').val('');
+                        } else {
+                            msg.removeClass('text-success').addClass('text-danger');
+                            msg.text((res.data && res.data.message) || 'Could not subscribe.');
+                        }
+                    })
+                    .catch(function () {
+                        msg.removeClass('text-success').addClass('text-danger');
+                        msg.text('Network error. Try again.');
+                    });
+            });
+        });
+    </script>
 {% endblock %}
 
 {% block js %}
@@ -142,6 +184,9 @@
     <section id="news" class="container content-section text-center">
         <br/><br/>
         <button type="button" class="btn btn-default" data-toggle="modal" data-target="#modal-news-form">Submit News</button>
+        <button type="button" class="btn btn-default" data-toggle="modal" data-target="#modal-newsletter" style="margin-left:8px;">
+            Subscribe by Email
+        </button>
         <br/><br/>
         
         {% for news_item in newsItems %}
@@ -187,5 +232,6 @@
     
     {% include "modals/modal_record.html" %}
     {% include "modals/modal_news.html" %}
+    {% include "modals/modal_newsletter.html" %}
     
 {% endblock %}

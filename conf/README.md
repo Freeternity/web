@@ -10,6 +10,19 @@ The `*.conf` files in this directory define Supervisor programs (processes) such
 - background workers (for example `freeternity.com.supervisor.normalizeNewsTimestamps.conf`)
 - load balancer helper (`freeternity.com.load_balance.conf`)
 - incremental garbage collector (`freeternity.com.supervisor.garbageCollect.conf`)
+- daily email newsletter (`freeternity.com.supervisor.sendNewsletter.conf`)
+
+### Newsletter (Postfix / SMTP)
+
+The app sends a daily HTML digest via `src/sendNewsletter.js`. Subscribers sign up on `/news` (“Spread love — Newsletter”); the worker also includes emails from CouchDB `users` and `applications` (unless unsubscribed).
+
+Required environment variables (set in `.env` or Supervisor `environment=`):
+
+- `NEWSLETTER_UNSUBSCRIBE_SECRET` — long random string used to sign unsubscribe links (generate e.g. `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`).
+- `SITE_URL` — public site URL, e.g. `https://freeternity.com` (must match links in emails).
+- `SMTP_TRANSPORT=smtp`, `SMTP_HOST=127.0.0.1`, `SMTP_PORT=25` for local Postfix (defaults).
+
+Optional: `NEWSLETTER_FROM`, `NEWSLETTER_SUBJECT`, `NEWSLETTER_FOOTER_ADDRESS` (default includes PO Box 1322, Frisco, TX 75034).
 
 How to enable:
 

@@ -145,19 +145,11 @@ console.log("admin_password set:", !!admin_password)
 // couchdb
 var nano = require('nano')('http://'+ admin_username + ':' + admin_password + '@localhost:5984');
 
-// settings var 
-var settings = {};
-settings.ALLOW_LOGIN = true;
-settings.HTML_ONLY = true;
-settings.DOMAIN = 'localhost';
-settings.EMAIL = 'longevity@freeternity.com'
-settings.COUCHDB_PREFIX = 'freeternity_';
-settings.LOCAL = false;
-// Allow overriding PORT via env so we can run multiple instances (port-based balancing).
+var settings = require('./settings.js');
 const parsedEnvPort = parseInt(process.env.PORT || '', 10);
-settings.PORT = Number.isFinite(parsedEnvPort) && parsedEnvPort > 0 ? parsedEnvPort : 3000;
-settings.NAME = 'Freeternity';
-settings.FAKE_INSERT = false;
+if (Number.isFinite(parsedEnvPort) && parsedEnvPort > 0) {
+    settings.PORT = parsedEnvPort;
+}
 module.exports = settings;
 
 app.set('views', __dirname + '/views');
@@ -173,9 +165,12 @@ const requireLogin = require('./middleware/requireLogin');
 const adminRoutes = require('./routes/adminRoutes');
 const applyRoutes = require('./routes/applyRoutes');
 const newsRoutes = require('./routes/newsRoutes');
+const newsletterRoutes = require('./routes/newsletterRoutes');
 const { request } = require('http');
 app.use('/api/news', newsRoutes);
 app.use('/api/apply', applyRoutes);
+app.use('/newsletter', newsletterRoutes);
+app.use('/api/newsletter', newsletterRoutes);
 // Other configurations and middleware
 
 app.use('/admin', requireLogin, adminRoutes);
@@ -530,7 +525,11 @@ app.post('/api/accounts/logout', (req, res) => {
 });
 
 app.post('/api/accounts/login', (req, res) => {
-    const { username, password } = req.body;
+    const username = req.body.username != null ? String(req.body.username).trim() : '';
+    const password = req.body.password != null ? String(req.body.password).trim() : '';
+    if (!username || !password) {
+        return res.status(400).json({ success: false, message: 'Username and password are required.' });
+    }
 
     // Check if the user is logging in as an admin
     if (username === admin_username && password === admin_password) {
@@ -557,7 +556,11 @@ app.post('/api/accounts/login', (req, res) => {
 });
 
 app.post('/api/accounts/register', (req, res) => {
-    const { username, password } = req.body;
+    const username = req.body.username != null ? String(req.body.username).trim() : '';
+    const password = req.body.password != null ? String(req.body.password).trim() : '';
+    if (!username || !password) {
+        return res.status(400).json({ success: false, message: 'Username and password are required.' });
+    }
 
     // Check if the user already exists
     usersDb.get(username, function(err, user) {

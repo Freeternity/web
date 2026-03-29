@@ -18,6 +18,15 @@
                 <div class="form-group">
                     <input type="password" id="password_modal" class="form-control" placeholder="Password" required>
                 </div>
+                <div class="form-group text-left">
+                    <div class="checkbox">
+                        <label>
+                            <input type="checkbox" id="modal_subscribe_newsletter" checked>
+                            Subscribe to Newsletter
+                        </label>
+                    </div>
+                    <input type="email" id="modal_newsletter_email" class="form-control" placeholder="Email (required if subscribing to newsletter)" style="margin-top:8px;">
+                </div>
                 <button type="submit" class="btn btn-info" onclick="ModalLogin.login_async()">Login or Register</button>
             </form>
             {#
@@ -39,6 +48,32 @@
 <script>
     var ModalLogin = this.ModalLogin = {
         login_yes: false,
+        subscribeNewsletterAfterAuth: function () {
+            if (!$('#modal_subscribe_newsletter').is(':checked')) {
+                return;
+            }
+            var email = ($('#modal_newsletter_email').val() || '').trim();
+            if (!email) {
+                alert('You selected Subscribe to Newsletter — please enter your email.');
+                return;
+            }
+            fetch('/api/newsletter/subscribe', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email: email })
+            })
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (data && data.ok) {
+                        alert(data.message || 'Newsletter subscription saved.');
+                    } else if (data && data.message) {
+                        alert(data.message);
+                    }
+                })
+                .catch(function () {
+                    console.warn('Newsletter subscribe request failed');
+                });
+        },
         logout: function() {
                 $.post("api/accounts/logout/", {}, function(response) {
                     alert(response.message || 'Logged out successfully');
@@ -124,33 +159,61 @@
                 }
             },
             login_async: function() {
-            var username = $('#username_modal').val();
-            var password = $('#password_modal').val();
+            var username = ($('#username_modal').val() || '').trim();
+            var password = ($('#password_modal').val() || '').trim();
+
+            if (!username || !password) {
+                alert('Please enter a username and password.');
+                return false;
+            }
+
+            function parseJsonResponse(response) {
+                if (response == null) return null;
+                if (typeof response === 'object') return response;
+                if (typeof response === 'string') {
+                    try { return JSON.parse(response); } catch (e) { return null; }
+                }
+                return null;
+            }
 
             var login_async = function () {
                 $.ajax("/api/accounts/login/", {
                     type: "POST",
+                    dataType: "json",
                     data: { username: username, password: password },
                     statusCode: {
                         200: function (response) {
-                            if (typeof response == "object") {
+                            var r = parseJsonResponse(response);
+                            if (r && r.success === true) {
                                 ModalLogin.login_yes = true;
-                                //var uri = window.location.href.split("#")[0];
-                                //window.location.href = uri;
                                 alert('Login success!');
                                 $('#logout-section').show();
                                 $('#logout-section-username').text(username);
+                                ModalLogin.subscribeNewsletterAfterAuth();
+                            } else {
+                                $('.alert').remove();
+                                var msg = (r && r.message) ? r.message : 'Login failed.';
+                                $('<div class="alert alert-warning" role="alert"></div>').text(msg).prependTo('.modal-body').fadeIn('slow');
+                                if (!ModalLogin.login_yes) {
+                                    register_async();
+                                }
                             }
                         },
                         400: function (response) {
                             $('.alert').remove();
                             var responseJSON = response.responseJSON;
-                            if (typeof responseJSON == "object") {
+                            if (responseJSON && responseJSON.message) {
+                                $('<div class="alert alert-warning" role="alert"></div>').text(responseJSON.message).prependTo('.modal-body').fadeIn('slow');
+                            } else if (typeof responseJSON == "object" && responseJSON !== null) {
                                 for (var key in responseJSON) {
-                                    $('<div class="alert alert-warning" role="alert"><b>' + key + '</b> ' + responseJSON[key][0] + '</div>').prependTo('.modal-body').fadeIn('slow');
+                                    if (Object.prototype.hasOwnProperty.call(responseJSON, key) && responseJSON[key] != null) {
+                                        var val = responseJSON[key];
+                                        var line = Array.isArray(val) ? val[0] : val;
+                                        $('<div class="alert alert-warning" role="alert"><b>' + key + '</b> ' + line + '</div>').prependTo('.modal-body').fadeIn('slow');
+                                    }
                                 }
                             }
-                            if (!ModalLogin.login_yes) {
+                            if (!ModalLogin.login_yes && username && password) {
                                 register_async();
                             }
                         },
@@ -161,19 +224,31 @@
             var register_async = function () {
                 $.ajax("/api/accounts/register/", {
                     type: "POST",
+                    dataType: "json",
                     data: { username: username, password: password, password_confirm: password },
                     statusCode: {
                         200: function (response) {
-                            alert('Registration successful. Logging in...');
-                            login_async();
+                            var r = parseJsonResponse(response);
+                            if (r && r.success === true) {
+                                alert('Registration successful. Logging in...');
+                                login_async();
+                            } else {
+                                $('.alert').remove();
+                                var msg = (r && r.message) ? r.message : 'Registration failed.';
+                                $('<div class="alert alert-warning" role="alert"></div>').text(msg).prependTo('.modal-body').fadeIn('slow');
+                            }
                         },
                         400: function (response) {
                             $('.alert').remove();
                             var responseJSON = response.responseJSON;
-                            if (typeof responseJSON == "object") {
+                            if (responseJSON && responseJSON.message) {
+                                $('<div class="alert alert-warning" role="alert"></div>').text(responseJSON.message).prependTo('.modal-body').fadeIn('slow');
+                            } else if (typeof responseJSON == "object" && responseJSON !== null) {
                                 for (var key in responseJSON) {
-                                    if (key != 'password_confirm') {
-                                        $('<div class="alert alert-warning" role="alert"><b>' + key + '</b> ' + responseJSON[key][0] + '</div>').prependTo('.modal-body').fadeIn('slow');
+                                    if (key != 'password_confirm' && Object.prototype.hasOwnProperty.call(responseJSON, key) && responseJSON[key] != null) {
+                                        var val = responseJSON[key];
+                                        var line = Array.isArray(val) ? val[0] : val;
+                                        $('<div class="alert alert-warning" role="alert"><b>' + key + '</b> ' + line + '</div>').prependTo('.modal-body').fadeIn('slow');
                                     }
                                 }
                             }
