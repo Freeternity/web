@@ -1,9 +1,15 @@
 /**
  * Daily newsletter worker (Postfix SMTP localhost:25 or sendmail).
  *   node src/sendNewsletter.js
+ *
+ * Env: set NEWSLETTER_UNSUBSCRIBE_SECRET (or SESSION_SECRET in web/.env) for valid unsubscribe links.
  */
 
-require('dotenv').config({ path: require('path').join(__dirname, '.env') });
+const path = require('path');
+const webRoot = path.join(__dirname, '..');
+// Parent web/.env first so SESSION_SECRET / CouchDB / SMTP match the main app when src/.env is minimal.
+require('dotenv').config({ path: path.join(webRoot, '.env') });
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 require('dotenv').config();
 
 const nano = require('nano')(
@@ -23,6 +29,22 @@ const applicationsDb = nano.use(settings.COUCHDB_PREFIX + 'applications');
 const subscribersDbName = settings.COUCHDB_PREFIX + settings.NEWSLETTER.SUBSCRIBERS_DB;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const LOG = '[sendNewsletter]';
+
+function logInfo(...args) {
+  console.log(LOG, ...args);
+}
+
+function logWarn(...args) {
+  console.warn(LOG, ...args);
+}
+
+function couchUrlForLog() {
+  const u = process.env.admin_username || '';
+  return u ? 'http://' + u + ':***@localhost:5984' : 'http://***@localhost:5984';
+}
+
 
 function escapeHtml(s) {
   if (s == null) return '';
@@ -74,12 +96,16 @@ async function collectRecipientEmails() {
   const db = await ensureSubscriberDb();
 
   const subBody = await db.list({ include_docs: true });
+  let subActive = 0;
   for (const row of subBody.rows || []) {
     const d = row.doc;
     if (!d || d._id.startsWith('_design')) continue;
     if (d.unsubscribed_at) continue;
     const em = (d.email || '').trim().toLowerCase();
-    if (EMAIL_RE.test(em)) set.add(em);
+    if (EMAIL_RE.test(em)) {
+      set.add(em);
+      subActive++;
+    }
   }
 
   function addEmailsFromRows(rows) {
@@ -92,16 +118,36 @@ async function collectRecipientEmails() {
   }
 
   const usersList = await usersDb.list({ include_docs: true });
+  const beforeUsers = set.size;
   addEmailsFromRows(usersList.rows);
+  const addedFromUsers = set.size - beforeUsers;
 
   const appList = await applicationsDb.list({ include_docs: true });
+  const beforeApps = set.size;
   addEmailsFromRows(appList.rows);
+  const addedFromApps = set.size - beforeApps;
+
+  logInfo(
+    'recipient sources: subscribers_db active emails=' +
+      subActive +
+      ', +users=' +
+      addedFromUsers +
+      ', +applications=' +
+      addedFromApps +
+      ', unique before suppress=' +
+      set.size
+  );
 
   const out = [];
+  let suppressed = 0;
   for (const em of set) {
-    if (await isEmailSuppressed(em)) continue;
+    if (await isEmailSuppressed(em)) {
+      suppressed++;
+      continue;
+    }
     out.push(em);
   }
+  if (suppressed) logInfo('suppressed (unsubscribed) count:', suppressed);
   return out.sort();
 }
 
@@ -114,7 +160,7 @@ async function fetchLatestArticles(limit) {
     });
     return r.docs || [];
   } catch (e) {
-    console.warn('Mango sort failed, falling back:', e.message || e);
+    logWarn('Mango sort failed, falling back:', e.message || e);
     const r = await newsDb.find({ selector: { _id: { $exists: true } }, limit: 5000 });
     const docs = r.docs || [];
     docs.sort((a, b) => parseNewsMs(b) - parseNewsMs(a));
@@ -222,23 +268,60 @@ async function sendOnce() {
   if (sending) return;
   sending = true;
   const nl = settings.NEWSLETTER;
+  const t0 = Date.now();
+
+  logInfo('run start', new Date().toISOString());
+  logInfo('CouchDB:', couchUrlForLog(), 'prefix:', settings.COUCHDB_PREFIX);
+  logInfo(
+    'transport:',
+    nl.TRANSPORT,
+    nl.TRANSPORT === 'sendmail'
+      ? 'path=' + nl.SENDMAIL_PATH
+      : 'host=' + nl.SMTP_HOST + ' port=' + nl.SMTP_PORT + ' secure=' + nl.SMTP_SECURE
+  );
+  logInfo('from:', nl.FROM_NAME, '<' + nl.FROM + '>', 'replyTo:', nl.REPLY_TO);
+  logInfo('site:', settings.SITE_URL, 'subject:', nl.SUBJECT);
 
   if (!nl.ENABLED) {
-    console.log('Newsletter disabled.');
+    logInfo('NEWSLETTER_ENABLED is false — exiting.');
     sending = false;
     return;
   }
   if (!nl.UNSUBSCRIBE_SECRET) {
-    console.error('Missing NEWSLETTER_UNSUBSCRIBE_SECRET.');
+    logWarn('Missing unsubscribe secret.');
+    logWarn(
+      'Set NEWSLETTER_UNSUBSCRIBE_SECRET in web/.env (or src/.env), or set SESSION_SECRET (used as fallback).'
+    );
+    logWarn('This worker loads ../.env then src/.env — same folder as the main app helps.');
+    logWarn('Example: NEWSLETTER_UNSUBSCRIBE_SECRET=' + '<openssl rand -hex 32>');
     sending = false;
     return;
   }
+  logInfo('unsubscribe secret: configured (length ' + String(nl.UNSUBSCRIBE_SECRET).length + ' chars)');
 
   try {
     const articles = await fetchLatestArticles(nl.ARTICLE_LIMIT);
+    logInfo('articles fetched:', articles.length, '(limit', nl.ARTICLE_LIMIT + ')');
+    if (articles.length) {
+      const preview = articles.slice(0, 5).map((a) => ({
+        title: (a.title || '').slice(0, 60),
+        url: (a.url || '').slice(0, 80),
+      }));
+      logInfo('article preview (up to 5):', JSON.stringify(preview));
+    }
+
     const recipients = await collectRecipientEmails();
+    logInfo('recipients after suppress filter:', recipients.length);
+    if (recipients.length) {
+      const show = recipients.slice(0, 15);
+      logInfo('recipient list sample (first ' + show.length + '):', show.join(', '));
+      if (recipients.length > show.length) {
+        logInfo('... and', recipients.length - show.length, 'more');
+      }
+    }
+
     if (!recipients.length) {
-      console.log('No newsletter recipients.');
+      logInfo('No newsletter recipients — nothing to send.');
       sending = false;
       return;
     }
@@ -247,9 +330,11 @@ async function sendOnce() {
     let ok = 0;
     let fail = 0;
 
-    for (const email of recipients) {
+    for (let i = 0; i < recipients.length; i++) {
+      const email = recipients[i];
       try {
-        await transport.sendMail({
+        logInfo('sending', i + 1 + '/' + recipients.length, '→', email);
+        const info = await transport.sendMail({
           from: '"' + nl.FROM_NAME + '" <' + nl.FROM + '>',
           to: email,
           replyTo: nl.REPLY_TO,
@@ -258,21 +343,36 @@ async function sendOnce() {
           html: buildNewsletterHtml(articles, email),
         });
         ok++;
+        const mid = info && (info.messageId || info.messageID);
+        logInfo('delivered OK:', email, mid ? 'messageId=' + mid : '');
       } catch (err) {
         fail++;
-        console.error('Send failed for', email, err.message || err);
+        logWarn('FAILED:', email, err && err.message ? err.message : err);
+        if (err && err.response) logWarn('SMTP response:', err.response);
       }
     }
-    console.log(
-      'Newsletter: ' + ok + ' ok, ' + fail + ' failed, ' + articles.length + ' articles, ' + recipients.length + ' recipients.'
+
+    const ms = Date.now() - t0;
+    logInfo(
+      'run complete in',
+      ms + 'ms:',
+      ok,
+      'sent,',
+      fail,
+      'failed,',
+      articles.length,
+      'articles,',
+      recipients.length,
+      'recipients'
     );
   } catch (err) {
-    console.error('sendNewsletter run failed:', err);
+    logWarn('run failed:', err && err.stack ? err.stack : err);
   } finally {
     sending = false;
   }
 }
 
 const intervalMs = settings.NEWSLETTER.SEND_INTERVAL_MS;
+logInfo('worker started; SEND_INTERVAL_MS=', intervalMs, '(' + Math.round(intervalMs / 3600000) + 'h)');
 sendOnce();
 setInterval(sendOnce, intervalMs);
