@@ -177,11 +177,15 @@ function createTransport() {
       newline: 'unix',
     });
   }
-  return nodemailer.createTransport({
+  const opts = {
     host: n.SMTP_HOST,
     port: n.SMTP_PORT,
     secure: n.SMTP_SECURE,
-  });
+  };
+  if (!n.SMTP_TLS_REJECT_UNAUTHORIZED) {
+    opts.tls = { rejectUnauthorized: false };
+  }
+  return nodemailer.createTransport(opts);
 }
 
 function buildNewsletterHtml(articles, recipientEmail) {
@@ -277,7 +281,14 @@ async function sendOnce() {
     nl.TRANSPORT,
     nl.TRANSPORT === 'sendmail'
       ? 'path=' + nl.SENDMAIL_PATH
-      : 'host=' + nl.SMTP_HOST + ' port=' + nl.SMTP_PORT + ' secure=' + nl.SMTP_SECURE
+      : 'host=' +
+          nl.SMTP_HOST +
+          ' port=' +
+          nl.SMTP_PORT +
+          ' secure=' +
+          nl.SMTP_SECURE +
+          ' tlsVerifyCert=' +
+          nl.SMTP_TLS_REJECT_UNAUTHORIZED
   );
   logInfo('from:', nl.FROM_NAME, '<' + nl.FROM + '>', 'replyTo:', nl.REPLY_TO);
   logInfo('site:', settings.SITE_URL, 'subject:', nl.SUBJECT);

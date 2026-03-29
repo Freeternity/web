@@ -39,6 +39,9 @@ module.exports = {
     SMTP_HOST: process.env.SMTP_HOST || '127.0.0.1',
     SMTP_PORT: parseInt(process.env.SMTP_PORT || '25', 10),
     SMTP_SECURE: process.env.SMTP_SECURE === 'true',
+    // Set SMTP_TLS_REJECT_UNAUTHORIZED=false if local Postfix uses a self-signed cert (STARTTLS on 25/587).
+    SMTP_TLS_REJECT_UNAUTHORIZED:
+      process.env.SMTP_TLS_REJECT_UNAUTHORIZED !== 'false',
     SENDMAIL_PATH: process.env.SENDMAIL_PATH || '/usr/sbin/sendmail',
     SEND_INTERVAL_MS: parseInt(
       process.env.NEWSLETTER_SEND_INTERVAL_MS || String(24 * 60 * 60 * 1000),
