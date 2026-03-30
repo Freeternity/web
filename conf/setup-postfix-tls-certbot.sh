@@ -49,6 +49,28 @@ LE_LIVE="/etc/letsencrypt/live/${DOMAIN}"
 CERT_FILE="${LE_LIVE}/fullchain.pem"
 KEY_FILE="${LE_LIVE}/privkey.pem"
 
+# After certbot, the live dir may be DOMAIN, DOMAIN-0001, … — use the newest fullchain.pem.
+refresh_le_paths() {
+  local base="/etc/letsencrypt/live"
+  local best="" best_t=0 d t
+  shopt -s nullglob
+  for d in "$base/${DOMAIN}" "$base/${DOMAIN}-"*; do
+    [ -f "$d/fullchain.pem" ] && [ -f "$d/privkey.pem" ] || continue
+    t=$(stat -c %Y "$d/fullchain.pem" 2>/dev/null || echo 0)
+    if [ "${t:-0}" -gt "$best_t" ]; then
+      best_t=$t
+      best=$d
+    fi
+  done
+  shopt -u nullglob
+  if [ -n "$best" ]; then
+    LE_LIVE="$best"
+    CERT_FILE="${LE_LIVE}/fullchain.pem"
+    KEY_FILE="${LE_LIVE}/privkey.pem"
+    log "Let's Encrypt live dir (newest fullchain):" "$LE_LIVE"
+  fi
+}
+
 DEPLOY_HOOK_DIR="/etc/letsencrypt/renewal-hooks/deploy"
 DEPLOY_HOOK_NAME="99-reload-postfix"
 DEPLOY_HOOK_PATH="${DEPLOY_HOOK_DIR}/${DEPLOY_HOOK_NAME}"
@@ -134,6 +156,7 @@ cmd_obtain_nginx() {
 apply_postfix_tls() {
   log "=== apply_postfix_tls ==="
   need_root
+  refresh_le_paths
   if have_cert; then
     log "cert files present:" "$CERT_FILE" "$KEY_FILE"
   else
