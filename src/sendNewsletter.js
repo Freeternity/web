@@ -32,12 +32,16 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const LOG = '[sendNewsletter]';
 
+function ts() {
+  return new Date().toISOString();
+}
+
 function logInfo(...args) {
-  console.log(LOG, ...args);
+  console.log(ts(), LOG, ...args);
 }
 
 function logWarn(...args) {
-  console.warn(LOG, ...args);
+  console.warn(ts(), LOG, ...args);
 }
 
 function couchUrlForLog() {
@@ -324,11 +328,8 @@ async function sendOnce() {
     const recipients = await collectRecipientEmails();
     logInfo('recipients after suppress filter:', recipients.length);
     if (recipients.length) {
-      const show = recipients.slice(0, 15);
-      logInfo('recipient list sample (first ' + show.length + '):', show.join(', '));
-      if (recipients.length > show.length) {
-        logInfo('... and', recipients.length - show.length, 'more');
-      }
+      // Full list in one line so supervisor/out logs always show every intended recipient (not only first N).
+      logInfo('recipients (full):', recipients.join(', '));
     }
 
     if (!recipients.length) {
