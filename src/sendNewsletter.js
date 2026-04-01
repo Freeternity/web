@@ -6,6 +6,8 @@
  */
 
 const path = require('path');
+const fs = require('fs');
+const util = require('util');
 const webRoot = path.join(__dirname, '..');
 // Parent web/.env first so SESSION_SECRET / CouchDB / SMTP match the main app when src/.env is minimal.
 require('dotenv').config({ path: path.join(webRoot, '.env') });
@@ -49,17 +51,56 @@ function ts() {
   return new Date().toISOString();
 }
 
+/** Sync line write so supervisor/systemd log files update immediately (console can stay buffered when not a TTY). */
+function logLine(fd, ...args) {
+  const line = util.format(ts(), LOG, ...args) + '\n';
+  try {
+    fs.writeSync(fd, line);
+  } catch (_) {
+    if (fd === 2) {
+      console.error(ts(), LOG, ...args);
+    } else {
+      console.log(ts(), LOG, ...args);
+    }
+  }
+}
+
 function logInfo(...args) {
-  console.log(ts(), LOG, ...args);
+  logLine(1, ...args);
 }
 
 function logWarn(...args) {
-  console.warn(ts(), LOG, ...args);
+  logLine(2, ...args);
 }
 
 function couchUrlForLog() {
   const u = process.env.admin_username || '';
   return u ? 'http://' + u + ':***@localhost:5984' : 'http://***@localhost:5984';
+}
+
+/** Extra detail from nano/CouchDB errors (helps when connection fails or Mango errors). */
+function couchErrDetail(e) {
+  if (!e || typeof e !== 'object') return String(e);
+  const parts = [];
+  if (e.statusCode != null) parts.push('status=' + e.statusCode);
+  if (e.error) parts.push('error=' + e.error);
+  if (e.reason) parts.push('reason=' + e.reason);
+  if (e.errid) parts.push('errid=' + e.errid);
+  if (e.message) parts.push(e.message);
+  return parts.length ? parts.join(' | ') : String(e);
+}
+
+/** Quick reachability check before heavier queries (helps diagnose boot-order / CouchDB down). */
+async function couchPing() {
+  const t0 = Date.now();
+  try {
+    const info = await nano.info();
+    const ver = info && info.version ? info.version : '?';
+    logInfo('CouchDB ping: OK in', Date.now() - t0, 'ms (version', ver + ')');
+  } catch (e) {
+    logWarn('CouchDB ping: FAILED in', Date.now() - t0, 'ms —', couchErrDetail(e));
+    throw e;
+  }
 }
 
 
@@ -87,11 +128,19 @@ function parseNewsMs(doc) {
 }
 
 async function ensureSubscriberDb() {
+  const t0 = Date.now();
   try {
     await nano.db.get(subscribersDbName);
+    logInfo('CouchDB subscribers DB exists:', subscribersDbName, '(' + (Date.now() - t0) + 'ms)');
   } catch (e) {
-    if (e.statusCode === 404) await nano.db.create(subscribersDbName);
-    else throw e;
+    if (e.statusCode === 404) {
+      logInfo('CouchDB subscribers DB missing, creating:', subscribersDbName);
+      await nano.db.create(subscribersDbName);
+      logInfo('CouchDB subscribers DB created:', subscribersDbName, '(' + (Date.now() - t0) + 'ms)');
+    } else {
+      logWarn('CouchDB subscribers DB get failed:', couchErrDetail(e));
+      throw e;
+    }
   }
   return nano.use(subscribersDbName);
 }
@@ -109,10 +158,14 @@ async function isEmailSuppressed(email) {
 }
 
 async function collectRecipientEmails() {
+  const tAll = Date.now();
   const set = new Set();
+  logInfo('CouchDB: ensureSubscriberDb + list sources...');
   const db = await ensureSubscriberDb();
 
+  let t = Date.now();
   const subBody = await db.list({ include_docs: true });
+  logInfo('CouchDB: subscribers list', '(rows=' + (subBody.rows && subBody.rows.length) + ') in', Date.now() - t, 'ms');
   let subActive = 0;
   for (const row of subBody.rows || []) {
     const d = row.doc;
@@ -134,12 +187,16 @@ async function collectRecipientEmails() {
     }
   }
 
+  t = Date.now();
   const usersList = await usersDb.list({ include_docs: true });
+  logInfo('CouchDB: users list', '(rows=' + (usersList.rows && usersList.rows.length) + ') in', Date.now() - t, 'ms');
   const beforeUsers = set.size;
   addEmailsFromRows(usersList.rows);
   const addedFromUsers = set.size - beforeUsers;
 
+  t = Date.now();
   const appList = await applicationsDb.list({ include_docs: true });
+  logInfo('CouchDB: applications list', '(rows=' + (appList.rows && appList.rows.length) + ') in', Date.now() - t, 'ms');
   const beforeApps = set.size;
   addEmailsFromRows(appList.rows);
   const addedFromApps = set.size - beforeApps;
@@ -157,6 +214,9 @@ async function collectRecipientEmails() {
 
   const out = [];
   let suppressed = 0;
+  t = Date.now();
+  const uniq = set.size;
+  logInfo('CouchDB: checking unsubscribe flags for', uniq, 'unique emails...');
   for (const em of set) {
     if (await isEmailSuppressed(em)) {
       suppressed++;
@@ -164,24 +224,39 @@ async function collectRecipientEmails() {
     }
     out.push(em);
   }
+  logInfo('CouchDB: suppress loop finished in', Date.now() - t, 'ms (suppressed=' + suppressed + ')');
   if (suppressed) logInfo('suppressed (unsubscribed) count:', suppressed);
+  logInfo('CouchDB: collectRecipientEmails total', Date.now() - tAll, 'ms');
   return out.sort();
 }
 
 async function fetchLatestArticles(limit) {
+  const t0 = Date.now();
   try {
+    logInfo('CouchDB: news Mango query (sorted by normalized_timestamp), limit', limit);
     const r = await newsDb.find({
       selector: { normalized_timestamp: { $exists: true } },
       sort: [{ normalized_timestamp: 'desc' }],
       limit,
     });
-    return r.docs || [];
-  } catch (e) {
-    logWarn('Mango sort failed, falling back:', e.message || e);
-    const r = await newsDb.find({ selector: { _id: { $exists: true } }, limit: 5000 });
     const docs = r.docs || [];
-    docs.sort((a, b) => parseNewsMs(b) - parseNewsMs(a));
-    return docs.slice(0, limit);
+    logInfo('CouchDB: news Mango OK, docs=', docs.length, 'in', Date.now() - t0, 'ms');
+    return docs;
+  } catch (e) {
+    logWarn('CouchDB: Mango sort query failed in', Date.now() - t0, 'ms —', couchErrDetail(e));
+    logWarn('Mango sort failed, falling back to unsorted fetch + local sort');
+    const t1 = Date.now();
+    try {
+      const r = await newsDb.find({ selector: { _id: { $exists: true } }, limit: 5000 });
+      const docs = r.docs || [];
+      docs.sort((a, b) => parseNewsMs(b) - parseNewsMs(a));
+      const sliced = docs.slice(0, limit);
+      logInfo('CouchDB: fallback fetch OK, using', sliced.length, 'docs in', Date.now() - t1, 'ms');
+      return sliced;
+    } catch (e2) {
+      logWarn('CouchDB: fallback fetch also failed:', couchErrDetail(e2));
+      throw e2;
+    }
   }
 }
 
@@ -328,6 +403,8 @@ async function sendOnce() {
   logInfo('unsubscribe secret: configured (length ' + String(nl.UNSUBSCRIBE_SECRET).length + ' chars)');
 
   try {
+    await couchPing();
+    logInfo('CouchDB: fetching latest articles (Mango query)...');
     const articles = await fetchLatestArticles(nl.ARTICLE_LIMIT);
     logInfo('articles fetched:', articles.length, '(limit', nl.ARTICLE_LIMIT + ')');
     if (articles.length) {
@@ -338,6 +415,7 @@ async function sendOnce() {
       logInfo('article preview (up to 5):', JSON.stringify(preview));
     }
 
+    logInfo('CouchDB: collecting recipient emails...');
     const recipients = await collectRecipientEmails();
     logInfo('recipients after suppress filter:', recipients.length);
     if (recipients.length) {
@@ -399,5 +477,6 @@ async function sendOnce() {
 
 const intervalMs = settings.NEWSLETTER.SEND_INTERVAL_MS;
 logInfo('worker started; SEND_INTERVAL_MS=', intervalMs, '(' + Math.round(intervalMs / 3600000) + 'h)');
+// First send runs as soon as the worker starts (no 24h delay). setInterval only schedules later runs.
 sendOnce();
 setInterval(sendOnce, intervalMs);
