@@ -12,6 +12,19 @@ require('dotenv').config({ path: path.join(webRoot, '.env') });
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 require('dotenv').config();
 
+// When stdout/stderr are not a TTY (supervisor, systemd, Docker), Node may block-buffer
+// console output so logs look "stuck" or appear only at exit. Force blocking writes.
+try {
+  if (process.stdout._handle && typeof process.stdout._handle.setBlocking === 'function') {
+    process.stdout._handle.setBlocking(true);
+  }
+  if (process.stderr._handle && typeof process.stderr._handle.setBlocking === 'function') {
+    process.stderr._handle.setBlocking(true);
+  }
+} catch (_) {
+  /* ignore on unsupported environments */
+}
+
 const nano = require('nano')(
   'http://' +
     process.env.admin_username +
